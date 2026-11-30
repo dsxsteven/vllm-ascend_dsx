@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ from vllm.logger import logger
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pcp_load_plan import (
     coalesce_copy_descriptors,
-    shard_window,
+    shard_range,
     slice_transfer_bounds,
 )
 from vllm_ascend.ops.triton.pcp_restore import checked_pcp_scatter
@@ -33,15 +34,24 @@ _BUFFER_ALIGNMENT = 2 * 1024 * 1024
 _GROUP_TIMEOUT = timedelta(minutes=2)
 _PLAN_CACHE_ENTRIES = 2
 _STATUS_BYTES = 512
-_WIRE_VERSION = 2
+_WIRE_VERSION = 3
 _MIN_COPY_RUN_BYTES = 64 * 1024
 _COPY_RUN_TILES = 4
+
+
+@dataclass(frozen=True)
+class _TransferPlan:
+    total_bytes: int
+    shard_bytes: int
+    local_bytes: int
+    local_slice: tuple
+    scatter_layout: tuple
 
 
 class PcpLayerwiseLoad:
     """One receive thread owns reusable staging and a private PCP communicator."""
 
-    def __init__(self, store: Backend, pcp_group: GroupCoordinator, *, prefetch: bool = False, overlap: bool = False):
+    def __init__(self, store: Backend, pcp_group: GroupCoordinator):
         self.store = store
         self.world_size = pcp_group.world_size
         self.rank = pcp_group.rank_in_group
@@ -49,8 +59,6 @@ class PcpLayerwiseLoad:
         profile = get_current_hardware_profile()
         self.copy_block_bytes = profile.pcp_kv_scatter_block_bytes
         self._plan_cache: OrderedDict = OrderedDict()
-        self.overlap_enabled = overlap
-        self.prefetch_enabled = prefetch or overlap
         self._prepared = None
         self._descriptor_capacity = 0
         self._host_descriptors = None
@@ -76,7 +84,7 @@ class PcpLayerwiseLoad:
             group_desc=group_name,
         )
         self.stream = torch.npu.Stream(device=self.device)
-        self.scatter_stream = torch.npu.Stream(device=self.device) if overlap else self.stream
+        self.scatter_stream = torch.npu.Stream(device=self.device)
         self._gather_ready = torch.npu.Event()
         self._batch_comm_done = torch.npu.Event()
         self._capacity = 0
@@ -88,9 +96,8 @@ class PcpLayerwiseLoad:
         self.h2d_bytes = 0
         self.restored_bytes = 0
         logger.info(
-            "PCP layerwise restore: dynamic single gather, in-band status, scatter_block=%d overlap=%s",
+            "PCP layerwise restore: single gather, in-band status, H2D prefetch and compute overlap, scatter_block=%d",
             self.copy_block_bytes,
-            overlap,
         )
 
     def _ensure_capacity(self, wire_bytes: int) -> None:
@@ -145,18 +152,12 @@ class PcpLayerwiseLoad:
         # A token retains the old task list, so identity cannot alias a new step.
         self.reset_prefetch()
         signatures = [None] * self.world_size
-        plan_identity = (
-            signature,
-            _WIRE_VERSION,
-            self._capacity,
-            self.prefetch_enabled,
-            self.overlap_enabled,
-        )
+        plan_identity = (signature, _WIRE_VERSION, self._capacity)
         dist.all_gather_object(signatures, plan_identity, group=self.control_group)
         if any(value != signatures[0] for value in signatures):
             raise RuntimeError("PCP layerwise load plans differ across ranks; refusing to mix KV data")
 
-    def _get_transfer_plan(self, sizes: np.ndarray) -> tuple:
+    def _get_transfer_plan(self, sizes: np.ndarray) -> _TransferPlan | None:
         # Cache only relative ranges, never a GVA or device address. Snapshot
         # lengths in the key so mutating/reusing a caller array cannot reuse an
         # obsolete plan. Two entries cover alternating KV layouts without
@@ -170,23 +171,21 @@ class PcpLayerwiseLoad:
             raise ValueError("Invalid packed KV byte range")
         ends = np.cumsum(sizes, dtype=np.int64)
         starts = ends - sizes
-        windows = tuple(
-            (
-                start,
-                end,
-                shard_bytes,
-                local_end - local_start,
-                slice_transfer_bounds(starts, ends, local_start, local_end),
-                self._scatter_layout(starts, ends, end, shard_bytes),
-            )
-            for start, end, shard_bytes, local_start, local_end in shard_window(
-                int(sizes.sum()), self.world_size, self.rank
-            )
+        total = int(sizes.sum())
+        if not total:
+            return None
+        shard_bytes, local_start, local_end = shard_range(total, self.world_size, self.rank)
+        plan = _TransferPlan(
+            total,
+            shard_bytes,
+            local_end - local_start,
+            slice_transfer_bounds(starts, ends, local_start, local_end),
+            self._scatter_layout(starts, ends, total, shard_bytes),
         )
-        self._plan_cache[key] = windows
+        self._plan_cache[key] = plan
         if len(self._plan_cache) > _PLAN_CACHE_ENTRIES:
             self._plan_cache.popitem(last=False)
-        return windows
+        return plan
 
     def _scatter_layout(self, starts: np.ndarray, ends: np.ndarray, total: int, shard_bytes: int) -> tuple:
         # Cache relative indices/offsets only. Virtual addresses are attached
@@ -205,11 +204,11 @@ class PcpLayerwiseLoad:
 
     def defer_prefetch_error(self, token: object, error: Exception) -> None:
         self.reset_prefetch()
-        self._prepared = (token, None, None, True, error)
+        self._prepared = (token, None, None, error)
 
-    def _read_plan(self, window: tuple, gvas: np.ndarray, copy_from_pool: Callable) -> tuple[bool, Exception | None]:
-        _, _, shard_bytes, valid, local_slice, _ = window
-        indices, offsets, packed, lengths = local_slice
+    def _read_plan(self, plan: _TransferPlan, gvas: np.ndarray, copy_from_pool: Callable) -> Exception | None:
+        shard_bytes, valid = plan.shard_bytes, plan.local_bytes
+        indices, offsets, packed, lengths = plan.local_slice
         failed, failure = False, None
         try:
             result = copy_from_pool(gvas[indices] + offsets, self.local.data_ptr() + packed, lengths)
@@ -227,22 +226,20 @@ class PcpLayerwiseLoad:
         self.local[shard_bytes : shard_bytes + _STATUS_BYTES].zero_()
         if failed:
             self.local[shard_bytes : shard_bytes + 1].fill_(1)
-        return failed, failure
+        return failure
 
     def prefetch(self, gvas: np.ndarray, sizes: np.ndarray, copy_from_pool: Callable, token: object) -> None:
         """Read this rank's complete shard ahead; no device collective here."""
-        if not self.prefetch_enabled:
-            return
         self.reset_prefetch()
         saved_gvas, saved_sizes = gvas.copy(), sizes.copy()
         try:
             plan = self._get_transfer_plan(saved_sizes)
             if not plan:
                 return
-            self._ensure_capacity(plan[0][2] + _STATUS_BYTES)
+            self._ensure_capacity(plan.shard_bytes + _STATUS_BYTES)
             with torch.npu.stream(self.stream):
-                failed, failure = self._read_plan(plan[0], saved_gvas, copy_from_pool)
-            self._prepared = (token, saved_gvas, saved_sizes, failed, failure)
+                failure = self._read_plan(plan, saved_gvas, copy_from_pool)
+            self._prepared = (token, saved_gvas, saved_sizes, failure)
         except Exception as exc:
             self.defer_prefetch_error(token, exc)
 
@@ -292,9 +289,6 @@ class PcpLayerwiseLoad:
         self._host_result.copy_(self._result, non_blocking=True)
 
     def _finish_batch(self) -> None:
-        if not self.overlap_enabled:
-            self.stream.synchronize()
-            return
         # Join both streams using one host wait. Recording even after a partial
         # enqueue covers communication whose normal ready event was not reached.
         try:
@@ -329,13 +323,11 @@ class PcpLayerwiseLoad:
             self.stream.synchronize()
         if not plan:
             return
-        assert len(plan) == 1
-        window = plan[0]
-        total, shard_bytes = window[1], window[2]
+        shard_bytes = plan.shard_bytes
         self._ensure_capacity(shard_bytes + _STATUS_BYTES)
         # In-band trailers separate rank payloads. Split source descriptors at
         # every rank boundary before coalescing, so no copy traverses a trailer.
-        indices, offsets, packed, lengths = window[5]
+        indices, offsets, packed, lengths = plan.scatter_layout
         descriptors = coalesce_copy_descriptors(
             packed,
             addrs[indices] + offsets,
@@ -347,13 +339,13 @@ class PcpLayerwiseLoad:
         with torch.npu.stream(self.stream):
             try:
                 if use_prepared:
-                    failed, failure = prepared[3:]
+                    failure = prepared[3]
                     if prepared[1] is None:
                         # A preparation failure may precede filling the trailer.
                         self.local[: shard_bytes + _STATUS_BYTES].zero_()
                         self.local[shard_bytes : shard_bytes + 1].fill_(1)
                 else:
-                    failed, failure = self._read_plan(window, gvas, copy_from_pool)
+                    failure = self._read_plan(plan, gvas, copy_from_pool)
                 with torch.npu.stream(self.scatter_stream):
                     count = self._upload_descriptors(descriptors)
                 with torch.profiler.record_function("kv_pool_pcp_all_gather"):
@@ -369,7 +361,7 @@ class PcpLayerwiseLoad:
                 self._finish_batch()
         if int(self._host_result[0]):
             raise RuntimeError("PCP layerwise pool read failed on at least one rank") from failure
-        self.restored_bytes += total
+        self.restored_bytes += plan.total_bytes
 
     def close(self) -> None:
         if self._closed:

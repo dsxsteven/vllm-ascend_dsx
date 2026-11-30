@@ -58,9 +58,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `false` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
-| `kv_pool_pcp_h2d_allgather` | bool | `false` | On A3/A5, split memcache layerwise MLA offload reads across PCP ranks and restore replicated KV with one AllGather per layer restore. Requires PCP > 1, DCP=1 and PP=1; excludes Mamba, shared-source KV and KVPP. PCP=1 keeps direct reads. Each rank sends its full dynamically sized shard, aligned to 512 bytes, plus a 512-byte status trailer. No fixed 32 MiB subdivision or standalone read-status AllReduce. Scatter checks every rank status before writing any target. Staging is allocated on demand, grows at drained boundaries and is reused; approximate payload storage is `B + B / PCP` per rank for a layer with `B` restored bytes, plus alignment and metadata. CPU control consensus handles buffer growth and step-plan agreement. Allocation failure is reported across ranks; no silent partial restore. |
-| `kv_pool_pcp_h2d_prefetch` | bool | `false` | Requires `kv_pool_pcp_h2d_allgather`. Read the next layer's complete local shard ahead into reusable staging. Only local reads and occasional CPU buffer-growth coordination occur during prefetch; the data AllGather and scatter remain at the selected model boundary. Token, source-address and size checks prevent stale prefetch reuse. |
-| `kv_pool_pcp_restore_overlap` | bool | `false` | Requires `kv_pool_pcp_h2d_allgather` and eager execution (`--enforce-eager`). On A3/A5, restore the next layer during local LI/SFA computation using a single dynamic receive buffer and event-ordered gather/scatter streams. On TP=1, non-SP paths with a local O-proj, defer the host join through local projection and routing submission; join before MoE communication or the next layer's KV use. TP/SP, communicating O-proj and legacy save callbacks retain the earlier bounded join. LI starts only after cache writes and model collectives; no-indexer paths start at SFA. The entry device fence still orders prior model communication. In-band status guards all scatter writes and errors are returned with the existing completion wait. Slot reuse, draft boundaries and unsupported attention paths retain demand loading. No arbitrary model-collective or graph-replay overlap. CPU tests cover byte restoration, failure propagation and scheduling; NPU accuracy and performance remain to be validated. |
+| `kv_pool_pcp_h2d_allgather` | bool | `false` | On A3/A5, split memcache layerwise MLA offload reads across PCP ranks and restore replicated KV with one AllGather per layer restore. Requires eager execution (`--enforce-eager`), PCP > 1, DCP=1 and PP=1; excludes Mamba, shared-source KV and KVPP. PCP=1 keeps direct reads. Each rank sends its full dynamically sized shard, aligned to 512 bytes, plus a 512-byte status trailer. No fixed 32 MiB subdivision or standalone read-status AllReduce. Scatter checks every rank status before writing any target. Staging is allocated on demand, grows at drained boundaries and is reused; approximate payload storage is `B + B / PCP` per rank for a layer with `B` restored bytes, plus alignment and metadata. CPU control consensus handles buffer growth and step-plan agreement. Allocation failure is reported across ranks; no silent partial restore. H2D lookahead, event-ordered AllGather/scatter streams, LI/SFA compute overlap and safe deferred joining are included automatically. See [PCP sharded restore](#pcp-sharded-restore). |
 | `mc2_comm_alg`                      | str  | `""`    | set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is only supported by A2/A3, and `"fullmesh_v2"` is only supported by A3 now. |
 | `enable_mc2_hierarchy_comm`         | bool | `False` | Enable dispatch/combine op inter-node communication by RoCE. This param will be deprecated and be replaced by mc2_comm_alg = "hierarchy" |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
@@ -379,6 +377,35 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
     }
 }
 ```
+
+## PCP sharded restore
+
+Use `--additional-config '{"kv_pool_pcp_h2d_allgather": true}'` together with
+`--enforce-eager` to enable the complete A3/A5 restore path. The default is
+`false`, which retains direct pool reads. PCP=1 also retains direct reads.
+Other existing service settings can remain in the same additional-config object.
+
+The single switch includes local H2D lookahead, one dynamically sized AllGather
+per nonempty layer restore, in-band read status, and event-ordered scatter.
+Token, source-address and size checks prevent stale prefetch reuse. Scatter
+checks every rank's status before writing any KV bytes; no standalone read-status
+AllReduce is issued. CPU control agreement for step plans and staging growth is
+still required to keep ranks consistent.
+
+Eligible next-layer restores overlap local Lightning Indexer and SFA computation.
+The LI window starts after cache writes and model collectives; paths without LI
+start at SFA. On TP=1, non-SP paths with local O-proj, joining is deferred through
+local projection and routing submission, and completes before MoE communication
+or the next KV consumer. TP/SP, communicating O-proj and legacy save callbacks
+retain the earlier safe join. Slot conflicts, draft boundaries and unsupported
+attention paths use demand loading. These correctness checks are automatic, not
+additional switches. Graph replay and arbitrary model collectives are not
+included in the overlap window.
+
+Remove the former experimental `kv_pool_pcp_h2d_prefetch` and
+`kv_pool_pcp_restore_overlap` keys from launch configurations, including keys set
+to `false`. They are no longer accepted. Keep only `kv_pool_pcp_h2d_allgather`;
+setting it to `true` now selects the full implementation described above.
 
 ## GDN internal prefill checkpoints
 

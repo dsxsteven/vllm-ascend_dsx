@@ -54,7 +54,7 @@ class DeferredEvent:
 @pytest.mark.parametrize("prefetch", [False, True])
 @pytest.mark.parametrize("peer_failure", [False, True])
 def test_single_gather_deferred_stream_lifetimes(monkeypatch, family, world, rank, prefetch, peer_failure):
-    loader = make_loader(monkeypatch, rank, world, family, True, True)
+    loader = make_loader(monkeypatch, rank, world, family)
     loader._ensure_capacity(16384)
     loader.stream, loader.scatter_stream = DeferredStream(), DeferredStream()
     loader._gather_ready, loader._batch_comm_done = DeferredEvent(), DeferredEvent()

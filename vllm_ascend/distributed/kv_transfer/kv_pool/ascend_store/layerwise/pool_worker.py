@@ -113,17 +113,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.pcp_load: PcpLayerwiseLoad | None = None
         self._pcp_overlap_layer: int | None = None
         self._pcp_h2d_prefetch_layer: int | None = None
+        # Direct-read connectors need not initialize the optional Ascend config.
         self.pcp_load_enabled = (
             "kv_pool_pcp_h2d_allgather" in vllm_config.additional_config
             and get_ascend_config().kv_pool_pcp_h2d_allgather
             and self.pcp_size > 1
         )
-        if (
-            self.pcp_load_enabled
-            and getattr(get_ascend_config(), "kv_pool_pcp_restore_overlap", False)
-            and not vllm_config.model_config.enforce_eager
-        ):
-            raise ValueError("kv_pool_pcp_restore_overlap requires enforce_eager=True")
+        if self.pcp_load_enabled and not vllm_config.model_config.enforce_eager:
+            raise ValueError("kv_pool_pcp_h2d_allgather requires enforce_eager=True")
         if self.pcp_load_enabled and not (
             self.backend_name == "memcache"
             and self.layerwise_offload
@@ -575,12 +572,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if getattr(self, "pcp_load_enabled", False):
             from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pcp_load import PcpLayerwiseLoad
 
-            self.pcp_load = PcpLayerwiseLoad(
-                self.m_store,
-                get_pcp_group(),
-                prefetch=get_ascend_config().kv_pool_pcp_h2d_prefetch,
-                overlap=get_ascend_config().kv_pool_pcp_restore_overlap,
-            )
+            self.pcp_load = PcpLayerwiseLoad(self.m_store, get_pcp_group())
         ready_event = threading.Event()
         self.kv_recv_thread = KVCacheStoreLayerRecvingThread(
             self.m_store,
@@ -755,11 +747,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 signature.update(shared_signatures[shared_id])
                 signature.update(json.dumps((task.group_id, task.layer_idx_in_group)).encode())
         signature.update(json.dumps(self.group_block_len, sort_keys=True).encode())
-        if getattr(self.pcp_load, "overlap_enabled", False) is True:
-            # Eligibility must be identical on every rank, including ranks
-            # without local query tokens. Addresses remain process-local.
-            signature.update(json.dumps(self.prefetch_layer_map, sort_keys=True).encode())
-            signature.update(json.dumps(getattr(self, "_dflash_draft_start_layer", None)).encode())
+        # Eligibility must be identical on every rank, including ranks
+        # without local query tokens. Addresses remain process-local.
+        signature.update(json.dumps(self.prefetch_layer_map, sort_keys=True).encode())
+        signature.update(json.dumps(getattr(self, "_dflash_draft_start_layer", None)).encode())
         self.pcp_load.validate_plan(signature.hexdigest())
 
     def _is_layerwise_save_leader(self) -> bool:
@@ -1711,7 +1702,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         draft_start = getattr(self, "_dflash_draft_start_layer", None)
         if (
             pcp_load is not None
-            and getattr(pcp_load, "prefetch_enabled", False)
             and layer_id < self.num_layers
             and (previous is None or layer_id > previous)
             and (draft_start is None or layer_id < draft_start)
@@ -1837,7 +1827,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         gate = reset_attention_compute_start_gate()
         try:
             self.kv_recv_thread.raise_if_failed()
-            if getattr(getattr(self, "pcp_load", None), "overlap_enabled", False) is True:
+            if getattr(self, "pcp_load", None) is not None:
                 layer_id = self.current_layer
                 gate.on_overlap_start = lambda: self._start_pcp_overlap_window(layer_id)
                 gate.on_overlap_finish = self._finish_pcp_overlap_window

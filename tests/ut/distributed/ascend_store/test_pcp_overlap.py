@@ -26,7 +26,7 @@ def make_worker(monkeypatch, layer=2):
     worker.layer_load_tasks = [[object()] for _ in range(worker.num_layers)]
     worker.layer_load_finished_events = [threading.Event() for _ in range(worker.num_layers)]
     worker.prefetch_layer_map = {3: (0,), 4: (1,), 5: (2,)}
-    worker.pcp_load = SimpleNamespace(overlap_enabled=True, prefetch_enabled=True, device="cpu")
+    worker.pcp_load = SimpleNamespace(device="cpu")
     worker.kv_recv_thread = MagicMock()
     worker._pcp_overlap_layer = None
     worker._layer_load_aborted = threading.Event()
@@ -50,9 +50,7 @@ def bind_window(worker, layer):
     return gate
 
 
-@pytest.mark.parametrize("pcp_size", [1, 8])
-@pytest.mark.parametrize("eager", [False, True])
-def test_collective_overlap_requires_eager_execution(monkeypatch, pcp_size, eager):
+def configured_worker(monkeypatch, *, enabled=True, pcp_size=8, eager=True, **overrides):
     def fake_base(self, *args):
         self.__dict__.update(
             pcp_size=pcp_size,
@@ -65,23 +63,66 @@ def test_collective_overlap_requires_eager_execution(monkeypatch, pcp_size, eage
             use_kvpp=False,
             has_shared_kv=False,
         )
+        self.__dict__.update(overrides)
 
     monkeypatch.setattr(pool_worker.BaseKVPoolWorker, "__init__", fake_base)
     monkeypatch.setattr(pool_worker.LayerwiseKVPoolWorker, "_init_layerwise_config", lambda self: None)
-    monkeypatch.setattr(
-        pool_worker,
-        "get_ascend_config",
-        lambda: SimpleNamespace(kv_pool_pcp_h2d_allgather=True, kv_pool_pcp_restore_overlap=True),
-    )
+    monkeypatch.setattr(pool_worker, "get_ascend_config", lambda: SimpleNamespace(kv_pool_pcp_h2d_allgather=enabled))
     config = SimpleNamespace(
-        additional_config={"kv_pool_pcp_h2d_allgather": True}, model_config=SimpleNamespace(enforce_eager=eager)
+        additional_config={"kv_pool_pcp_h2d_allgather": enabled}, model_config=SimpleNamespace(enforce_eager=eager)
     )
-    if pcp_size > 1 and not eager:
-        with pytest.raises(ValueError, match="enforce_eager=True"):
-            pool_worker.LayerwiseKVPoolWorker(config, True)
+    return pool_worker.LayerwiseKVPoolWorker(config, True)
+
+
+@pytest.mark.parametrize("pcp_size", [1, 8])
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_single_switch_requires_eager_only_for_active_pcp(monkeypatch, pcp_size, eager, enabled):
+    if enabled and pcp_size > 1 and not eager:
+        with pytest.raises(ValueError, match="kv_pool_pcp_h2d_allgather requires enforce_eager=True"):
+            configured_worker(monkeypatch, pcp_size=pcp_size, eager=eager, enabled=enabled)
     else:
-        worker = pool_worker.LayerwiseKVPoolWorker(config, True)
-        assert worker.pcp_load_enabled is (pcp_size > 1)
+        worker = configured_worker(monkeypatch, pcp_size=pcp_size, eager=eager, enabled=enabled)
+        assert worker.pcp_load_enabled is (enabled and pcp_size > 1)
+        assert worker.pcp_load is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"backend_name": "mooncake"},
+        {"layerwise_offload": False},
+        {"use_mla": False},
+        {"dcp_size": 2},
+        {"pp_size": 2},
+        {"use_mamba": True},
+        {"use_kvpp": True},
+        {"has_shared_kv": True},
+    ],
+)
+def test_single_switch_preserves_topology_guards(monkeypatch, enabled, overrides):
+    if enabled:
+        with pytest.raises(ValueError, match="replicated MLA KV"):
+            configured_worker(monkeypatch, enabled=enabled, **overrides)
+    else:
+        assert not configured_worker(monkeypatch, enabled=enabled, **overrides).pcp_load_enabled
+
+
+def test_direct_reads_do_not_install_pcp_overlap_or_prefetch(monkeypatch):
+    worker = make_worker(monkeypatch)
+    worker.pcp_load = None
+    worker.num_prefetch_layers = 0
+    worker.use_kvpp = False
+    worker.kv_role = "kv_both"
+    worker.external_slot_release_waiter = None
+    worker.layer_load_finished_events[2].set()
+    worker.wait_for_layer_load()
+    gate = attention_fence.get_attention_compute_start_gate()
+    assert gate.on_overlap_start is None and gate.on_overlap_finish is None
+    worker._submit_pcp_h2d_prefetch(3)
+    worker.kv_recv_thread.add_request.assert_not_called()
+    torch.npu.synchronize.assert_not_called()
 
 
 @pytest.mark.parametrize("consumer_only", [False, True])
@@ -198,12 +239,11 @@ def test_window_cancel_and_legacy_callbacks_remain_independent(monkeypatch):
     assert worker.kv_recv_thread.add_request.call_count == 2
 
 
-def test_mixed_overlap_flags_are_rejected_before_step(monkeypatch):
+def test_old_protocol_is_rejected_before_step(monkeypatch):
     loader = make_loader(monkeypatch)
-    loader.overlap_enabled = True
 
     def gather(output, identity, **kwargs):
-        output[:] = [identity, (*identity[:-1], False)]
+        output[:] = [identity, (identity[0], 2, identity[2], True, True)]
 
     monkeypatch.setattr(pcp_load.dist, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="plans differ"):
@@ -214,7 +254,7 @@ def test_mixed_overlap_flags_are_rejected_before_step(monkeypatch):
 @pytest.mark.parametrize("world_size", [2, 8, 16])
 @pytest.mark.parametrize("include_indexer", [False, True])
 def test_byte_exact_restore_executes_while_compute_is_inflight(monkeypatch, family, world_size, include_indexer):
-    loader = make_loader(monkeypatch, world_size=world_size, family=family, prefetch=True, overlap=True)
+    loader = make_loader(monkeypatch, world_size=world_size, family=family)
     source = torch.arange(world_size * 1024 + 13, dtype=torch.int64).to(torch.uint8)
     target = torch.full((source.numel() + 32,), 0xA5, dtype=torch.uint8)
     compute_submitted = threading.Event()

@@ -7,7 +7,7 @@ import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pcp_load_plan import (
     coalesce_copy_descriptors,
-    shard_window,
+    shard_range,
     slice_transfer,
 )
 
@@ -22,24 +22,22 @@ def test_restore_reads_each_source_byte_once(pcp, sizes):
     destinations = [[np.full(int(n) + 32, 0xA5, dtype=np.uint8) for n in sizes] for _ in range(pcp)]
     coverage = [np.zeros(int(n), dtype=np.int16) for n in sizes]
     total = int(sizes.sum())
-    plans = [list(shard_window(total, pcp, rank, capacity=1024)) for rank in range(pcp)]
+    plans = [shard_range(total, pcp, rank) for rank in range(pcp)]
     bytes_per_rank = [0] * pcp
-    for window_index in range(len(plans[0])):
-        shards = []
-        for rank in range(pcp):
-            start, end, width, left, right = plans[rank][window_index]
-            shard = np.zeros(width, dtype=np.uint8)
-            indices, offsets, packed, lengths = slice_transfer(sizes, left, right)
-            for i, offset, target, length in zip(indices, offsets, packed, lengths, strict=True):
-                shard[target : target + length] = sources[i][offset : offset + length]
-                coverage[i][offset : offset + length] += 1
-                bytes_per_rank[rank] += int(length)
-            shards.append(shard)
-        gathered = np.concatenate(shards)
-        indices, offsets, packed, lengths = slice_transfer(sizes, start, end)
-        for rank in range(pcp):
-            for i, offset, source, length in zip(indices, offsets, packed, lengths, strict=True):
-                destinations[rank][i][16 + offset : 16 + offset + length] = gathered[source : source + length]
+    shards = []
+    for rank, (width, left, right) in enumerate(plans):
+        shard = np.zeros(width, dtype=np.uint8)
+        indices, offsets, packed, lengths = slice_transfer(sizes, left, right)
+        for i, offset, target, length in zip(indices, offsets, packed, lengths, strict=True):
+            shard[target : target + length] = sources[i][offset : offset + length]
+            coverage[i][offset : offset + length] += 1
+            bytes_per_rank[rank] += int(length)
+        shards.append(shard)
+    gathered = np.concatenate(shards)
+    indices, offsets, packed, lengths = slice_transfer(sizes, 0, total)
+    for rank in range(pcp):
+        for i, offset, source, length in zip(indices, offsets, packed, lengths, strict=True):
+            destinations[rank][i][16 + offset : 16 + offset + length] = gathered[source : source + length]
     assert sum(bytes_per_rank) == total
     for i, expected in enumerate(sources):
         np.testing.assert_array_equal(coverage[i], np.ones(len(expected)))
@@ -49,22 +47,27 @@ def test_restore_reads_each_source_byte_once(pcp, sizes):
             assert np.all(destinations[rank][i][-16:] == 0xA5)
 
 
-def test_large_layer_uses_one_dynamic_window_and_equal_shards():
-    total = (32 * 1024 * 1024 + 1024 * 1024) * 16 + 193
-    for rank in range(16):
-        windows = list(shard_window(total, 16, rank))
-        assert len(windows) == 1
-        assert all(width > 32 * 1024 * 1024 for _, _, width, _, _ in windows)
-        assert all(width % 512 == 0 for _, _, width, _, _ in windows)
-    totals = [sum(right - left for _, _, _, left, right in shard_window(total, 16, r)) for r in range(16)]
-    assert sum(totals) == total
-    assert max(totals) - min(totals) < 512 * 16
+@pytest.mark.parametrize("world", [2, 3, 8, 16])
+@pytest.mark.parametrize("total", [0, 1, 511, 512, 513, (33 * 1024 * 1024) * 16 + 193])
+def test_single_shard_is_aligned_unbounded_and_covers_every_byte(world, total):
+    plans = [shard_range(total, world, rank) for rank in range(world)]
+    widths = {width for width, _, _ in plans}
+    assert len(widths) == 1
+    width = widths.pop()
+    assert width % 512 == 0 and width * world >= total
+    assert width * world - total < 512 * world
+    assert plans[0][1] == 0 and plans[-1][2] == total
+    assert all(left <= right for _, left, right in plans)
+    assert all(plans[i][2] == plans[i + 1][1] for i in range(world - 1))
+    assert sum(right - left for _, left, right in plans) == total
+    if total > 32 * 1024 * 1024 * world:
+        assert width > 32 * 1024 * 1024
 
 
 @pytest.mark.parametrize("args", [(-1, 2, 0), (1, 1, 0), (1, 2, 2), (1, 2, -1)])
 def test_invalid_topology_rejected(args):
     with pytest.raises(ValueError):
-        list(shard_window(*args))
+        shard_range(*args)
 
 
 def test_invalid_byte_range_rejected():

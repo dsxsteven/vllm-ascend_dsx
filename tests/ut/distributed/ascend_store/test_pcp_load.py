@@ -24,7 +24,7 @@ def cpu_scatter(pointers, gathered, result, payload, world, trailer, block):
             ctypes.memmove(dst, src, length)
 
 
-def make_loader(monkeypatch, rank=0, world_size=2, family="A3", prefetch=False, overlap=False):
+def make_loader(monkeypatch, rank=0, world_size=2, family="A3"):
     real_device = torch.device
     monkeypatch.setattr(torch, "device", lambda *args, **kw: real_device("cpu"))
     monkeypatch.setattr(torch.npu, "Stream", lambda **kw: MagicMock())
@@ -42,7 +42,7 @@ def make_loader(monkeypatch, rank=0, world_size=2, family="A3", prefetch=False, 
     monkeypatch.setattr(pcp_load, "checked_pcp_scatter", cpu_scatter)
     store = SimpleNamespace(device_id=0, register_buffer=MagicMock(), unregister_buffer=MagicMock())
     group = SimpleNamespace(ranks=list(range(world_size)), world_size=world_size, rank_in_group=rank)
-    return pcp_load.PcpLayerwiseLoad(store, group, prefetch=prefetch, overlap=overlap)
+    return pcp_load.PcpLayerwiseLoad(store, group)
 
 
 def read_bytes(srcs, dsts, sizes):
@@ -87,7 +87,7 @@ def install_gather(monkeypatch, loader, sources, failed_rank=None):
 @pytest.mark.parametrize("lengths", [[1], [17, 0, 31], [4097, 73, 16384], [65537, 512, 131072]])
 @pytest.mark.parametrize("prefetch", [False, True])
 def test_single_gather_restore_and_reuse(monkeypatch, family, world, rank, lengths, prefetch):
-    loader = make_loader(monkeypatch, rank, world, family, prefetch, True)
+    loader = make_loader(monkeypatch, rank, world, family)
     sources, targets, gvas, addrs, sizes = byte_case(loader, lengths)
     calls = install_gather(monkeypatch, loader, sources)
     for step in range(2):
@@ -113,7 +113,7 @@ def test_single_gather_restore_and_reuse(monkeypatch, family, world, rank, lengt
 @pytest.mark.parametrize("family", ["A3", "A5"])
 @pytest.mark.parametrize("failure", ["return", "exception", "peer", "prefetch_error"])
 def test_failure_participates_but_never_publishes_and_recovers(monkeypatch, family, failure):
-    loader = make_loader(monkeypatch, family=family, prefetch=True, overlap=True)
+    loader = make_loader(monkeypatch, family=family)
     sources, targets, gvas, addrs, sizes = byte_case(loader, [101, 0, 2049])
     calls = install_gather(monkeypatch, loader, sources, 1 if failure == "peer" else None)
 
@@ -151,7 +151,7 @@ def test_empty_restore_does_not_allocate_or_communicate(monkeypatch):
 
 @pytest.mark.parametrize("family", ["A3", "A5"])
 def test_payload_above_old_32_mib_limit_is_one_gather(monkeypatch, family):
-    loader = make_loader(monkeypatch, family=family, prefetch=True, overlap=True)
+    loader = make_loader(monkeypatch, family=family)
     length = 70 * 1024 * 1024 + 17
     source = torch.arange(256, dtype=torch.int64).to(torch.uint8).repeat((length + 255) // 256)[:length]
     target = torch.full((length + 32,), 0xA5, dtype=torch.uint8)
@@ -198,7 +198,7 @@ def test_failed_growth_keeps_old_registered_storage(monkeypatch):
 @pytest.mark.parametrize("family", ["A3", "A5"])
 def test_descriptor_growth_does_not_reuse_pending_model_storage(monkeypatch, family):
     """A freed model tensor may still have a queued write on its own stream."""
-    loader = make_loader(monkeypatch, family=family, overlap=True)
+    loader = make_loader(monkeypatch, family=family)
     main = object()
     active = [main]
     real_empty = torch.empty
@@ -244,7 +244,7 @@ def test_descriptor_growth_does_not_reuse_pending_model_storage(monkeypatch, fam
 
 @pytest.mark.parametrize("family", ["A3", "A5"])
 def test_staging_growth_allocates_on_restore_stream(monkeypatch, family):
-    loader = make_loader(monkeypatch, family=family, overlap=True)
+    loader = make_loader(monkeypatch, family=family)
     main = object()
     active = [main]
     real_empty = torch.empty
@@ -272,7 +272,7 @@ def test_staging_growth_allocates_on_restore_stream(monkeypatch, family):
 
 @pytest.mark.parametrize("mismatch", ["token", "size", "gva"])
 def test_stale_prefetch_is_not_reused(monkeypatch, mismatch):
-    loader = make_loader(monkeypatch, prefetch=True)
+    loader = make_loader(monkeypatch)
     sources, targets, gvas, addrs, sizes = byte_case(loader, [4097])
     install_gather(monkeypatch, loader, sources)
     token = object()
@@ -305,7 +305,7 @@ def test_cached_plan_reuses_ranges_but_tracks_mutated_sizes(monkeypatch):
     assert loader._get_transfer_plan(sizes.copy()) is first
     sizes[1] += 512
     second = loader._get_transfer_plan(sizes)
-    assert second is not first and second[0][1] == int(sizes.sum())
+    assert second is not first and second.total_bytes == int(sizes.sum())
     # The cache contains relative ranges only; production copy attaches the
     # current destination addresses, including after an allocator reuses them.
     for lengths in ([513, 1537], [513, 1537]):
@@ -317,8 +317,8 @@ def test_cached_plan_reuses_ranges_but_tracks_mutated_sizes(monkeypatch):
     assert len(loader._plan_cache) == 2
 
 
-@pytest.mark.parametrize("field", [1, 2, 3, 4])
-def test_wire_capacity_and_mode_mismatch_rejected_before_data_collective(monkeypatch, field):
+@pytest.mark.parametrize("field", [1, 2])
+def test_wire_and_capacity_mismatch_rejected_before_data_collective(monkeypatch, field):
     loader = make_loader(monkeypatch)
 
     def gather(out, identity, **kwargs):
@@ -337,6 +337,7 @@ def test_plan_digest_tracks_logical_selection_not_virtual_addresses():
     worker = object.__new__(LayerwiseKVPoolWorker)
     worker.pcp_load = MagicMock()
     worker.group_block_len = {0: [16, 8]}
+    worker.prefetch_layer_map = {}
     shared = SimpleNamespace(
         req_ids=["r"], load_keys=["key-b", "key-a"], block_ids_arr=np.array([7, 2]), block_gvas_arr=np.array([100, 200])
     )
@@ -355,4 +356,10 @@ def test_plan_digest_tracks_logical_selection_not_virtual_addresses():
     assert digest() != first
     shared.block_ids_arr = np.array([7, 2])
     worker.group_block_len = {0: [8, 16]}
+    assert digest() != first
+    worker.group_block_len = {0: [16, 8]}
+    worker.prefetch_layer_map = {1: (0,)}
+    assert digest() != first
+    worker.prefetch_layer_map = {}
+    worker._dflash_draft_start_layer = 1
     assert digest() != first
