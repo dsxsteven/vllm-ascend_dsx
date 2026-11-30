@@ -3,7 +3,7 @@
 """Real CPU byte buffers exercise production single-gather orchestration."""
 
 import ctypes
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -193,6 +193,81 @@ def test_failed_growth_keeps_old_registered_storage(monkeypatch):
         loader._ensure_capacity(3 * 1024 * 1024)
     assert loader.local.data_ptr() == old_pointer
     assert loader.store.unregister_buffer.call_args.args[0] != [old_pointer]
+
+
+@pytest.mark.parametrize("family", ["A3", "A5"])
+def test_descriptor_growth_does_not_reuse_pending_model_storage(monkeypatch, family):
+    """A freed model tensor may still have a queued write on its own stream."""
+    loader = make_loader(monkeypatch, family=family, overlap=True)
+    main = object()
+    active = [main]
+    real_empty = torch.empty
+
+    @contextmanager
+    def stream_context(stream):
+        previous, active[0] = active[0], stream
+        try:
+            yield
+        finally:
+            active[0] = previous
+
+    monkeypatch.setattr(torch.npu, "stream", stream_context)
+    loader.gathered = torch.zeros(4096, dtype=torch.uint8)
+    for count in (1, 17, 10400):
+        # Model allocator can immediately recycle this storage on its own
+        # stream, where a later write is still ordered before its next use.
+        capacity = max(count, 2 * loader._descriptor_capacity)
+        pending = real_empty((1, 3 * capacity), dtype=torch.int64)
+
+        def allocate(*args, pending=pending, **kwargs):
+            is_device_buffer = "device" in kwargs and "pin_memory" not in kwargs
+            if is_device_buffer and active[0] is main:
+                assert tuple(args[0]) == tuple(pending.shape)
+                return pending
+            return real_empty(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", allocate)
+        loader._ensure_descriptors(count)
+        lengths = np.ones(count, dtype=np.int64)
+        sources = np.arange(count, dtype=np.int64)
+        destinations = sources + 100000
+        with stream_context(loader.scatter_stream):
+            loader._upload_descriptors((sources, destinations, lengths))
+        # Complete the earlier model-stream write after the restore upload.
+        pending.fill_(0x6F6E6F6E6F6E6F6E)
+        actual = loader._device_descriptors.view(-1)[: 3 * count].view(3, count)
+        assert torch.equal(actual[0], torch.from_numpy(sources + loader.gathered.data_ptr()))
+        assert torch.equal(actual[1], torch.from_numpy(destinations))
+        assert torch.equal(actual[2], torch.from_numpy(lengths))
+        assert active[0] is main
+
+
+@pytest.mark.parametrize("family", ["A3", "A5"])
+def test_staging_growth_allocates_on_restore_stream(monkeypatch, family):
+    loader = make_loader(monkeypatch, family=family, overlap=True)
+    main = object()
+    active = [main]
+    real_empty = torch.empty
+    owners = []
+
+    @contextmanager
+    def stream_context(stream):
+        previous, active[0] = active[0], stream
+        try:
+            yield
+        finally:
+            active[0] = previous
+
+    def allocate(*args, **kwargs):
+        owners.append(active[0])
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch.npu, "stream", stream_context)
+    monkeypatch.setattr(torch, "empty", allocate)
+    loader._ensure_capacity(1024)
+    loader._ensure_capacity(3 * 1024 * 1024)
+    assert len(owners) == 4 and all(owner is loader.stream for owner in owners)
+    assert active[0] is main
 
 
 @pytest.mark.parametrize("mismatch", ["token", "size", "gva"])

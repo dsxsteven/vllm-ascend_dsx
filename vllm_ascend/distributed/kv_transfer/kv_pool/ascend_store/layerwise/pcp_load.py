@@ -81,7 +81,8 @@ class PcpLayerwiseLoad:
         self._batch_comm_done = torch.npu.Event()
         self._capacity = 0
         self._storage = self.local = self.gathered = None
-        self._result = torch.empty((1,), dtype=torch.uint8, device=self.device)
+        with torch.npu.stream(self.scatter_stream):
+            self._result = torch.empty((1,), dtype=torch.uint8, device=self.device)
         self._host_result = torch.empty((1,), dtype=torch.uint8, device="cpu", pin_memory=self.device.type != "cpu")
         self._closed = False
         self.h2d_bytes = 0
@@ -107,10 +108,14 @@ class PcpLayerwiseLoad:
         attempted_registration = False
         error = None
         try:
-            storage = torch.empty(capacity + _BUFFER_ALIGNMENT, dtype=torch.uint8, device=self.device)
-            offset = (-storage.data_ptr()) % _BUFFER_ALIGNMENT
-            local = storage[offset : offset + capacity]
-            gathered = torch.empty(capacity * self.world_size, dtype=torch.uint8, device=self.device)
+            # Allocate on the consuming stream. An allocation on the caller's
+            # default stream may reuse a block with pending model writes; using
+            # it immediately on a restore stream would race those writes.
+            with torch.npu.stream(self.stream):
+                storage = torch.empty(capacity + _BUFFER_ALIGNMENT, dtype=torch.uint8, device=self.device)
+                offset = (-storage.data_ptr()) % _BUFFER_ALIGNMENT
+                local = storage[offset : offset + capacity]
+                gathered = torch.empty(capacity * self.world_size, dtype=torch.uint8, device=self.device)
             attempted_registration = True
             self.store.register_buffer([local.data_ptr()], [capacity])
         except Exception as exc:
@@ -251,7 +256,11 @@ class PcpLayerwiseLoad:
         self._host_descriptors = torch.empty(
             shape, dtype=torch.int64, device="cpu", pin_memory=self.device.type != "cpu"
         )
-        self._device_descriptors = torch.empty(shape, dtype=torch.int64, device=self.device)
+        # The allocator may reuse storage before its previous stream's queued
+        # writes finish. Keep descriptor allocation, upload and scatter on the
+        # same stream instead of borrowing the model/default stream's pool.
+        with torch.npu.stream(self.scatter_stream):
+            self._device_descriptors = torch.empty(shape, dtype=torch.int64, device=self.device)
 
     def _upload_descriptors(self, descriptors: tuple) -> int:
         sources, destinations, lengths = descriptors
