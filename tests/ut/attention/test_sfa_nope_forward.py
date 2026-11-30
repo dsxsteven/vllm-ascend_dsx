@@ -25,6 +25,9 @@ def mock_scatter_nd_update(monkeypatch):
         return cache
 
     monkeypatch.setattr(sparse_mla.torch_npu, "npu_scatter_nd_update_", scatter, raising=False)
+    # Native extensions may be importable even when all UT tensors are on CPU.
+    # Keep the optimized cache-store dispatch on the same numerical reference.
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter, raising=False)
 
 
 @pytest.mark.parametrize("block_size", [128, 640])
