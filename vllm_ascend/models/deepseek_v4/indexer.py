@@ -442,7 +442,7 @@ class DeepseekV4Indexer(nn.Module):
         sin = cache_metadata.sin[layer_name][:num_tokens]
         aux_stream = overlap_plan.aux_stream
         if self.skip_topk:
-            topk_indices = self._get_cached_topk_indices(num_tokens)
+            topk_indices = self._get_cached_topk_indices(num_tokens, getattr(cache_metadata, "chunk_offset", 0))
         elif aux_stream is not None:
             indexer_q = self._cv_compute_query_and_update_cache_multistream(
                 hidden_states,
@@ -483,7 +483,7 @@ class DeepseekV4Indexer(nn.Module):
             overlap_plan.scatter_attention_compressed_kv(compressed_kv, compress_slot_mapping)
 
         if self.use_index_cache:
-            self._update_cached_topk_indices(topk_indices)
+            self._update_cached_topk_indices(topk_indices, getattr(cache_metadata, "chunk_offset", 0))
         return topk_indices
 
     def _cv_compute_query_and_update_cache_multistream(
