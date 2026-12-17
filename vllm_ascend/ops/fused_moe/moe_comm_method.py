@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.distributed.parallel_state import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
@@ -28,10 +29,20 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
-from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import (
+    MoEFusedExpertsInput,
+    MoEWeights,
+    slice_fused_experts_input_along_tokens,
+)
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+from vllm_ascend.ops.fused_moe.moe_ffn_chunking import (
+    balanced_chunk_ranges,
+    run_moe_ffn_in_token_chunks,
+    supports_moe_ffn_chunking,
+    uniform_chunk_count,
+)
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -93,12 +104,21 @@ class FusedExpertsResult:
 class MoECommMethod(ABC):
     """Base class for MoE communication methods."""
 
+    ffn_chunk_size: int = 0
+
     def __init__(self, moe_config: FusedMoEConfig):
         self.moe_config = moe_config
 
         self.token_dispatcher = self._get_token_dispatcher()
         self.prepare_finalize = self._get_prepare_finalize()
         self.lora_context = None
+        try:
+            config = get_ascend_config()
+        except RuntimeError:
+            # Early initialization without an Ascend config keeps the original path.
+            return
+        if getattr(config, "enable_ffn_chunking", False) is True:
+            self.ffn_chunk_size = config.ffn_chunk_size
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
@@ -128,12 +148,8 @@ class MoECommMethod(ABC):
         hidden_states = self.prepare_finalize.finalize(hidden_states, reduce_results, padded_hidden_states_shape)
         return hidden_states
 
-    def fused_experts(
-        self,
-        fused_experts_input: MoEFusedExpertsInput,
-        quant_method=None,
-    ):
-        # Check constraints
+    @staticmethod
+    def _check_fused_experts_input(fused_experts_input: MoEFusedExpertsInput) -> None:
         assert fused_experts_input.hidden_states.dtype in [
             torch.float32,
             torch.float16,
@@ -146,25 +162,17 @@ class MoECommMethod(ABC):
         moe_comm_method = _EXTRA_CTX.moe_comm_method
         assert moe_comm_method is not None, "Missing communication context"
 
+    def fused_experts(
+        self,
+        fused_experts_input: MoEFusedExpertsInput,
+        quant_method=None,
+    ):
+        self._check_fused_experts_input(fused_experts_input)
         before_dispatch_evt = maybe_record_event()
 
-        token_dispatch_input = build_token_dispatch_input(
-            fused_experts_input=fused_experts_input,
+        token_dispatch_output, mlp_output, before_gmm2_evt = self._dispatch_and_compute(
+            fused_experts_input, quant_method, chunk_mlp=bool(self.ffn_chunk_size)
         )
-        token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        mlp_compute_input = build_mlp_compute_input(
-            fused_experts_input=fused_experts_input,
-            token_dispatch_output=token_dispatch_output,
-            moe_config=self.moe_config,
-        )
-        if quant_method is None:
-            # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
-            # its own MLP implementation.
-            mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
-        else:
-            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
-
         before_combine_evt = maybe_record_event()
         routed_out = self.token_dispatcher.token_combine(
             hidden_states=mlp_output,
@@ -183,7 +191,39 @@ class MoECommMethod(ABC):
             expert_tokens=token_dispatch_output.group_list,
         )
 
-    def _apply_mlp(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
+    def _dispatch_and_compute(self, fused_experts_input, quant_method, *, chunk_mlp: bool):
+        token_dispatch_input = build_token_dispatch_input(
+            fused_experts_input=fused_experts_input,
+        )
+        token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+        mlp_compute_input = build_mlp_compute_input(
+            fused_experts_input=fused_experts_input,
+            token_dispatch_output=token_dispatch_output,
+            moe_config=self.moe_config,
+        )
+        if (
+            chunk_mlp
+            and self.lora_context is None
+            and mlp_compute_input.hidden_states.shape[0] > self.ffn_chunk_size
+            and supports_moe_ffn_chunking(mlp_compute_input)
+        ):
+            output, event = run_moe_ffn_in_token_chunks(
+                mlp_compute_input,
+                chunk_size=self.ffn_chunk_size,
+                apply_mlp=lambda chunk: self._apply_mlp_dispatched(chunk, quant_method),
+            )
+        else:
+            output, event = self._apply_mlp_dispatched(mlp_compute_input, quant_method)
+        return token_dispatch_output, output, event
+
+    def _apply_mlp_dispatched(self, mlp_compute_input, quant_method):
+        # Legacy implementations (310P) override the MLP directly.
+        if quant_method is None:
+            return self._apply_mlp(mlp_compute_input)
+        return apply_moe_mlp(mlp_compute_input, quant_method)
+
+    def _apply_mlp(self, mlp_compute_input: MoEMlpComputeInput) -> tuple[torch.Tensor, object | None]:
         raise NotImplementedError(
             "Comm method must either override _apply_mlp or receive a quant_method "
             "so the MLP stage can be orchestrated by MoeActionMethod."
@@ -270,6 +310,65 @@ class AlltoAllCommImpl(MoECommMethod):
 
     def _get_prepare_finalize(self):
         return PrepareAndFinalizeWithAll2All(self.moe_config)
+
+    def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
+        if not self.ffn_chunk_size:
+            return super().fused_experts(fused_experts_input, quant_method)
+
+        # TP tensor_split can be uneven too. Every EP peer must enter the
+        # agreement, including a short, idle or LoRA rank. LoRA has a separate
+        # permutation map for the full batch and cannot be sliced here.
+        num_tokens = fused_experts_input.hidden_states.shape[0]
+        has_lora = self.lora_context is not None or fused_experts_input.lora_context is not None
+        num_chunks = uniform_chunk_count(0 if has_lora else num_tokens, self.ffn_chunk_size, get_ep_group())
+        if num_chunks == 1:
+            return super().fused_experts(fused_experts_input, quant_method)
+
+        self._check_fused_experts_input(fused_experts_input)
+        before_dispatch_evt = maybe_record_event()
+        routed_out = None
+        expert_tokens = None
+        dispatcher = cast(TokenDispatcherWithAll2AllV, self.token_dispatcher)
+        for start, end in balanced_chunk_ranges(num_tokens, num_chunks):
+            chunk = slice_fused_experts_input_along_tokens(fused_experts_input, start, end)
+            dispatched, mlp_output, before_gmm2_evt = self._dispatch_and_compute(chunk, quant_method, chunk_mlp=False)
+            metadata = dispatched.combine_metadata
+            group_list_type = dispatched.group_list_type
+            if expert_tokens is None:
+                expert_tokens = dispatched.group_list.clone()
+            else:
+                expert_tokens.add_(dispatched.group_list)
+            del dispatched, chunk
+
+            before_combine_evt = maybe_record_event()
+            # This choice depends only on model-wide fields. All ranks must
+            # issue the same number of exchanges, even with no local experts hit.
+            if mlp_output.shape[1] == 4096 and mlp_output.dtype == torch.bfloat16:
+                received = dispatcher.exchange_combine_columns(mlp_output, metadata)
+                del mlp_output
+                combined = dispatcher._combine_postprocess(received, metadata)
+                del received
+            else:
+                send = dispatcher._combine_preprocess(mlp_output, metadata)
+                del mlp_output
+                combined = dispatcher.combine_prepared(send, metadata)
+                del send
+            if routed_out is None:
+                routed_out = combined.new_empty((num_tokens, *combined.shape[1:]))
+            routed_out[start:end].copy_(combined)
+            del combined, metadata
+
+        assert routed_out is not None
+        # The 0.34 shared expert waits for all routed GMM1 vector work.
+        return FusedExpertsResult(
+            routed_out=routed_out,
+            before_dispatch_evt=before_dispatch_evt,
+            before_gmm2_evt=before_gmm2_evt,
+            before_combine_evt=before_combine_evt,
+            shared_activation_overlap_start_evt=before_gmm2_evt,
+            group_list_type=group_list_type,
+            expert_tokens=expert_tokens,
+        )
 
 
 class FusedMC2CommImpl(MoECommMethod):
@@ -431,6 +530,10 @@ class FusedMC2CommImpl(MoECommMethod):
             # from scheduler/graph config — rank-invariant.
             rank_invariant_cap = getattr(self.token_dispatcher, "max_num_tokens_per_rank", 0)
             num_max_tokens_per_rank = max(1, int(rank_invariant_cap))
+        # Uniform inputs always fit a chunk. With uneven inputs the smallest
+        # rank can force fewer rounds, so retain the full static capacity.
+        if self.ffn_chunk_size and self.token_dispatcher.global_bs == 0:
+            num_max_tokens_per_rank = min(num_max_tokens_per_rank, self.ffn_chunk_size)
         num_topk = self.moe_config.experts_per_token
         num_experts = self.moe_config.num_experts
         expert_per_rank = max(1, num_experts // int(self.token_dispatcher.ep_world_size))
@@ -509,6 +612,8 @@ class FusedMC2CommImpl(MoECommMethod):
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
         num_tokens = fused_experts_input.hidden_states.shape[0]
         num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
+        if self.ffn_chunk_size and self.token_dispatcher.global_bs == 0:
+            num_max_tokens = min(num_max_tokens, self.ffn_chunk_size)
         if num_tokens > num_max_tokens:
             raise ValueError(
                 f"MegaMoe received {num_tokens} tokens per rank, but its symmetric buffer "
@@ -649,12 +754,55 @@ class FusedMC2CommImpl(MoECommMethod):
             **shared_kwargs,
             **activation_kwargs,
         )
-        # NOTE: self.expert_token_nums is only used by the
-        # mega_moe path (enable_fused_mc2 == 1) as a
-        # pre-allocated in/out buffer. The MegaMoe op returns a fresh
-        # expert_tokens tensor that is consumed by the caller via the
-        # return value, so there is nothing to keep on the instance.
+        # Only dispatch_ffn_combine reuses self.expert_token_nums.
+        # MegaMoE returns fresh counters for each invocation.
         return out, expert_tokens
+
+    def _apply_dispatch_ffn_combine(
+        self,
+        fused_experts_input: MoEFusedExpertsInput,
+        weights: MoEWeights,
+        *,
+        out: torch.Tensor,
+        max_output_size: int,
+    ) -> torch.Tensor:
+        """Apply one fused MC2 round and return this round's expert counts."""
+        assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
+        assert self.expert_token_nums is not None
+
+        torch.ops._C_ascend.dispatch_ffn_combine(  # type: ignore
+            x=fused_experts_input.hidden_states,
+            weight1=weights.w1,
+            weight2=weights.w2,
+            expert_idx=fused_experts_input.topk_ids,
+            scale1=weights.w1_scale,
+            scale2=weights.w2_scale,
+            bias1=weights.w1_scale_bias,
+            bias2=weights.w2_scale_bias,
+            probs=fused_experts_input.topk_weights.to(torch.float32),
+            group=self.token_dispatcher.moe_all_to_all_group_name,
+            max_output_size=max_output_size,
+            swiglu_limit=self.swiglu_limit,
+            world_size=self.token_dispatcher.ep_world_size,
+            x_active_mask=fused_experts_input.routing.mc2_mask,
+            out=out,
+            expert_token_nums=self.expert_token_nums,
+        )
+        return self.expert_token_nums
+
+    def _dispatch_capacity(self, num_chunks: int) -> int:
+        """Bound the plain fused kernel workspace using rank-invariant sizes."""
+        # 0.34 reserves 0 (auto) for MegaMoE only. The other kernel requires
+        # a positive capacity and historically caps its receive rows at 65536.
+        if num_chunks == 1:
+            return 65536
+        assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
+        world = self.token_dispatcher.ep_world_size
+        max_rows = self.ffn_chunk_size
+        if self.token_dispatcher.global_bs:
+            per_rank = (self.token_dispatcher.global_bs + world - 1) // world
+            max_rows = (per_rank + num_chunks - 1) // num_chunks
+        return min(65536, max_rows * world * self.moe_config.experts_per_token)
 
     def fused_experts(
         self,
@@ -672,45 +820,53 @@ class FusedMC2CommImpl(MoECommMethod):
             "token_dispatcher must be an instance of TokenDispatcherWithMC2."
         )
 
-        expert_tokens = None
-        if self.enable_fused_mc2 == 1:
-            if _EXTRA_CTX.use_mega_moe:
+        if self.enable_fused_mc2 != 1:
+            raise ValueError(f"Wrong value of {self.enable_fused_mc2=}")
+
+        num_tokens = fused_experts_input.hidden_states.shape[0]
+        num_chunks = 1
+        if self.ffn_chunk_size:
+            group = get_mc2_group() if self.token_dispatcher.global_bs else None
+            num_chunks = uniform_chunk_count(num_tokens, self.ffn_chunk_size, group)
+
+        use_mega = _EXTRA_CTX.use_mega_moe
+        if not use_mega:
+            assert weights.w1_scale_bias is not None and weights.w2_scale_bias is not None, (
+                "w1_scale_bias and w2_scale_bias cannot be None when enable_fused_mc2=1."
+            )
+        if num_chunks == 1:
+            if use_mega:
                 out, expert_tokens = self._apply_cann_mega_moe(
                     fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
                 )
             else:
-                assert not (weights.w1_scale_bias is None or weights.w2_scale_bias is None), (
-                    "w1_scale_bias and w2_scale_bias cannot be None when enable_fused_mc2=1."
-                )
-
                 out = torch.empty_like(fused_experts_input.hidden_states)
-                # The plain-MC2 dispatch_ffn_combine kernel has no auto mode:
-                # keep its historical fixed output capacity. It must NOT read
-                # mega_moe_max_tokens, whose 0 now means "operator
-                # auto-compute" for the MegaMoe symm buffer only.
-                max_output_size = 65536
-                torch.ops._C_ascend.dispatch_ffn_combine(  # type: ignore
-                    x=fused_experts_input.hidden_states,
-                    weight1=weights.w1,
-                    weight2=weights.w2,
-                    expert_idx=fused_experts_input.topk_ids,
-                    scale1=weights.w1_scale,
-                    scale2=weights.w2_scale,
-                    bias1=weights.w1_scale_bias,
-                    bias2=weights.w2_scale_bias,
-                    probs=fused_experts_input.topk_weights.to(torch.float32),
-                    group=self.token_dispatcher.moe_all_to_all_group_name,
-                    max_output_size=max_output_size,
-                    swiglu_limit=self.swiglu_limit,
-                    world_size=self.token_dispatcher.ep_world_size,
-                    x_active_mask=fused_experts_input.routing.mc2_mask,
-                    out=out,
-                    expert_token_nums=self.expert_token_nums,
+                expert_tokens = self._apply_dispatch_ffn_combine(
+                    fused_experts_input, weights, out=out, max_output_size=self._dispatch_capacity(1)
                 )
-                expert_tokens = self.expert_token_nums
-        else:
-            raise ValueError(f"Wrong value of {self.enable_fused_mc2=}")
-        return FusedExpertsResult(
-            routed_out=out,
-            expert_tokens=expert_tokens,
-        )
+            return FusedExpertsResult(routed_out=out, expert_tokens=expert_tokens)
+
+        capacity = self._dispatch_capacity(num_chunks) if not use_mega else 0
+        out = None if use_mega else torch.empty_like(fused_experts_input.hidden_states)
+        expert_tokens = None
+        for start, end in balanced_chunk_ranges(num_tokens, num_chunks):
+            chunk = slice_fused_experts_input_along_tokens(fused_experts_input, start, end)
+            if use_mega:
+                chunk_out, counts = self._apply_cann_mega_moe(
+                    chunk, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
+                )
+                if out is None:
+                    out = chunk_out.new_empty((num_tokens, *chunk_out.shape[1:]))
+                out[start:end].copy_(chunk_out)
+                del chunk_out
+            else:
+                assert out is not None
+                counts = self._apply_dispatch_ffn_combine(chunk, weights, out=out[start:end], max_output_size=capacity)
+            # The kernel may overwrite the same counter buffer on the next call.
+            if expert_tokens is None:
+                expert_tokens = counts.clone()
+            else:
+                expert_tokens.add_(counts)
+            del counts, chunk
+        assert out is not None
+        return FusedExpertsResult(routed_out=out, expert_tokens=expert_tokens)

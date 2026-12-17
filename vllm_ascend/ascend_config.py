@@ -549,6 +549,8 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "enable_ffn_chunking": false,
+            "ffn_chunk_size": 4096,
             "enable_attention_chunking": false,
             "attention_chunk_size": 8192,
             "enable_attn_chunk": false,
@@ -689,6 +691,9 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    # Eager routed-expert FFN token chunking, independent of attention.
+    enable_ffn_chunking: bool = False
+    ffn_chunk_size: int = 4096
     # Eager prefill, including projections and indexer/cache updates.
     enable_attention_chunking: bool = False
     attention_chunk_size: int = 8192
@@ -797,6 +802,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.ffn_chunk_size <= 0:
+            raise ValueError(f"ffn_chunk_size must be positive, got {self.ffn_chunk_size}")
         if self.attention_chunk_size <= 0:
             raise ValueError("attention_chunk_size must be positive")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -833,6 +840,8 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_ffn_chunking and not vc.model_config.enforce_eager:
+            raise ValueError("enable_ffn_chunking requires --enforce-eager")
         if self.enable_attention_chunking and not vc.model_config.enforce_eager:
             raise ValueError("enable_attention_chunking requires --enforce-eager")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
