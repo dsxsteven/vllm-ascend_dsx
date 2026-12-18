@@ -1267,7 +1267,13 @@ class TestAscendSFAImpl(TestBase):
                     "cache", (hidden, hidden, hidden, hidden)
                 )
                 self.impl._sfa_preprocess_mlapo = self.impl._sfa_preprocess_prolog_v3
-                self.impl._get_indexcache_topk_indices = lambda _: torch.zeros(2, 1, dtype=torch.int64)
+
+                def get_cached_indices(num_tokens, offset=0):
+                    self.assertEqual(offset, 0)
+                    self.assertEqual(num_tokens, 2)
+                    return torch.zeros(num_tokens, 1, dtype=torch.int64)
+
+                self.impl._get_indexcache_topk_indices = get_cached_indices
                 self.impl._execute_sparse_flash_attention_process = lambda *_args: torch.ones(2, 4)
                 self.impl._v_up_proj = lambda x: x
                 self.impl._finalize_o_proj = lambda x, output: output.copy_(x)

@@ -2279,6 +2279,10 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
         patch(
             "vllm_ascend.attention.sfa_v1.get_ascend_config",
             return_value=SimpleNamespace(
+                enable_attn_chunk=False,
+                attn_chunk_size=1024,
+                verify_attn_chunk=False,
+                enable_attention_chunking=False,
                 enable_sparse_sfa_c8=False,
                 enable_sparse_sfa_turboquant=False,
                 enable_mlapo=False,

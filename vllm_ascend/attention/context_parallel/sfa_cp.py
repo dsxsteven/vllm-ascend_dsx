@@ -5,10 +5,12 @@ from typing import Any, TypeVar
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
+from vllm.logger import logger
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
@@ -27,6 +29,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.sfa_chunking import SFAChunk, build_pcp_query_chunks, glm_pcp_chunk_size
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -38,10 +41,15 @@ from vllm_ascend.attention.utils import (
     PreprocessType,
     has_requests_to_run_as_prefill,
     is_dcp_enabled,
+    maybe_save_kv_layer_to_connector,
+    notify_kv_cache_written,
     split_decodes_and_prefills,
+    wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate
 from vllm_ascend.utils import (
     enable_sfa_dcp_force_tmajor_restore,
     enable_sfa_dcp_sharded_indexer,
@@ -81,6 +89,7 @@ class AscendSFADCPMetadata(AscendSFAMetadata):
     """SFA metadata fields used only by the DCP execution path."""
 
     dcp_context: DCPContext | None = None
+    pcp_query_chunks: tuple[SFAChunk, ...] = ()
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -425,6 +434,9 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
             supports_dcp_with_varlen,
         )
         pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.pcp_chunk_size = 0
+        if getattr(self, "use_pcp", False) and not self.nope:
+            self.pcp_chunk_size = glm_pcp_chunk_size(get_ascend_config(), vllm_config)
         max_num_input_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.pcp_indexer_slot_mapping_buf = torch.empty(
             (max_num_input_tokens * pcp_size,),
@@ -525,6 +537,8 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
             metadata.slot_mapping = metadata.pcp_prolog_global_slots
             if num_decode_tokens:
                 metadata.slot_mapping = torch.cat((rank_slots[0, :num_decode_tokens], metadata.slot_mapping))
+        if getattr(self, "pcp_chunk_size", 0):
+            metadata.pcp_query_chunks = build_pcp_query_chunks(metadata, common_attn_metadata, self.pcp_chunk_size)
         return metadata
 
 
@@ -559,6 +573,101 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 break
         if self._dcp_index_topk <= 0:
             raise RuntimeError("index_topk must be set in the model config for DCP SFA.")
+
+    def _forward_impl(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        # Keep the parent forward's PCP weight-switch context around all chunks.
+        if not getattr(attn_metadata, "pcp_query_chunks", ()):
+            return super()._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        assert output is not None
+        assert self.preprocess_type == PreprocessType.NATIVE and not self.uses_packed_sfa_main_cache
+        kv_cache = self._compose_sfa_kv_cache(kv_cache)
+        assert kv_cache is not None
+        hidden_states = hidden_states[: attn_metadata.num_input_tokens]
+        chunks = attn_metadata.pcp_query_chunks
+        indexer_md = self._get_indexer_attn_metadata()
+        if self.runtime_has_indexer and (
+            indexer_md is None
+            or [(c.start, c.end) for c in chunks] != [(c.start, c.end) for c in indexer_md.pcp_query_chunks]
+        ):
+            raise RuntimeError("GLM PCP attention and indexer query partitions disagree")
+
+        # Keep the same collective order as an unchunked rank, including a
+        # peer with zero local queries. Only the low-rank projections span
+        # the padded input. The full KV history is gathered exactly once.
+        assert self.fused_qkv_a_proj is not None and self.q_a_layernorm is not None
+        qkv = self.fused_qkv_a_proj(hidden_states)[0]
+        q_c, kv = qkv.split([self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1)
+        q_c = self.q_a_layernorm(q_c)
+        wait_for_kv_layer_from_connector(layer_name)
+        if self.layerwise_kv_cache_hook is not None:
+            self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
+        finish = self.exec_kv(
+            kv,
+            attn_metadata.cos,
+            attn_metadata.sin,
+            kv_cache,
+            self._get_sfa_kv_slot_mapping(attn_metadata),
+            attn_metadata,
+            defer_wait=True,
+        )
+        self._prefetch_o_proj_in_preprocess()
+        assert callable(finish)
+        finish()
+        del finish, kv, qkv
+        self._on_kv_cache_written(kv_cache, attn_metadata)
+        weights = None
+        if self.runtime_has_indexer:
+            self._prepare_indexer_metadata(indexer_md, attn_metadata)
+            self._before_indexer(attn_metadata)
+            weights = self.indexer.prepare_pcp_keys(hidden_states, indexer_md)
+        notify_kv_cache_written(self.layer_name or "")
+        self._prefetch_o_proj_before_attention(attn_metadata)
+        gathered = tuple(t.contiguous() for t in self._finish_dcp_kv_gather(kv_cache, attn_metadata))
+        logger.info_once(
+            "GLM PCP+DCP SFA: %s local queries, %s chunks, one KV gather.", attn_metadata.num_actual_tokens, len(chunks)
+        )
+        with attention_transfer_window():
+            for i, chunk in enumerate(chunks):
+                start, end, view = chunk.start, chunk.end, chunk.metadata
+                q, pe = self._q_proj_and_k_up_proj(q_c[start:end])
+                pe = self.rope_single(pe, view.cos, view.sin)
+                if self.skip_topk:
+                    topk = self._get_indexcache_topk_indices(end - start, offset=start)
+                else:
+                    assert weights is not None and indexer_md is not None
+                    topk = self.indexer.select_pcp_queries(
+                        hidden_states[start:end],
+                        q_c[start:end],
+                        weights[start:end],
+                        indexer_md.pcp_query_chunks[i].metadata,
+                    )
+                    if self.use_index_cache:
+                        self._update_indexcache_topk_indices(topk, offset=start)
+                # Calling the DCP execution method here would start a new
+                # collective on every chunk. These are already complete pages.
+                latent = DeviceOperator.execute_sparse_flash_attention_process(
+                    self,
+                    q,
+                    pe,
+                    gathered,
+                    topk,
+                    view,
+                    view.cum_query_lens,
+                    view.seq_lens,
+                    block_table=view.block_table,
+                    sparse_mode=3,
+                    return_lse=False,
+                )
+                del q, pe, topk
+                projected = self._v_up_proj(latent)
+                del latent
+                if self.g_proj is not None:
+                    flash_attention_gate(projected, self.g_proj(hidden_states[start:end].contiguous())[0])
+                self._finalize_o_proj(projected, output[start:end])
+                del projected
+        output[attn_metadata.num_actual_tokens : attn_metadata.num_input_tokens].zero_()
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return output
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.

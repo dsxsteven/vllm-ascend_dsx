@@ -549,6 +549,13 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "enable_ffn_chunking": false,
+            "ffn_chunk_size": 4096,
+            "enable_attention_chunking": false,
+            "attention_chunk_size": 8192,
+            "enable_attn_chunk": false,
+            "attn_chunk_size": 1024,
+            "verify_attn_chunk": false,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
@@ -684,6 +691,29 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    # Eager routed-expert FFN token chunking, independent of attention.
+    enable_ffn_chunking: bool = False
+    ffn_chunk_size: int = 4096
+    # Eager prefill, including projections and indexer/cache updates.
+    enable_attention_chunking: bool = False
+    attention_chunk_size: int = 8192
+    # SFA query-dim chunking: split the sparse-flash-attention query token
+    # range into chunks of ``attn_chunk_size`` during prefill so only one
+    # chunk-sized attention output is live at a time, lowering the MTP step0
+    # prefill peak driven by the query-token-proportional tensors (the
+    # raw attention output). Uses real RoPE query count so DecodeOnly
+    # draft step zero is eligible. Default OFF.
+    enable_attn_chunk: bool = False
+    # Query-dim chunk size (token count). Each halving yields diminishing
+    # returns because the operator workspace is a constant floor; too small a
+    # value raises launch count and serial steps. Only takes effect when
+    # ``enable_attn_chunk`` is True. ``<= 0`` disables chunking.
+    attn_chunk_size: int = 1024
+    # One-shot correctness probe: run the full single-call SFA once as a
+    # reference and compare each chunk slice elementwise, raising on mismatch.
+    # Debugging only — doubles attention cost and holds a full reference
+    # output. Disable after first on-device verification.
+    verify_attn_chunk: bool = False
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -774,6 +804,10 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.ffn_chunk_size <= 0:
+            raise ValueError(f"ffn_chunk_size must be positive, got {self.ffn_chunk_size}")
+        if self.attention_chunk_size <= 0:
+            raise ValueError("attention_chunk_size must be positive")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
@@ -808,6 +842,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_ffn_chunking and not vc.model_config.enforce_eager:
+            raise ValueError("enable_ffn_chunking requires --enforce-eager")
+        if self.enable_attention_chunking and not vc.model_config.enforce_eager:
+            raise ValueError("enable_attention_chunking requires --enforce-eager")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -181,4 +181,25 @@ def build_fused_experts_input(
             is_per_channel_weight=is_per_channel_weight,
         ),
         lora_context=lora_context,
+    )
+
+
+def slice_fused_experts_input_along_tokens(
+    fused_experts_input: MoEFusedExpertsInput,
+    start: int,
+    end: int,
+) -> MoEFusedExpertsInput:
+    """Slice raw token rows while sharing layer weights, quantization and expert topology."""
+    routing = fused_experts_input.routing
+    sliced_routing = replace(
+        routing,
+        mc2_mask=(routing.mc2_mask[start:end] if routing.mc2_mask is not None else None),
+        pertoken_scale=(routing.pertoken_scale[start:end] if routing.pertoken_scale is not None else None),
+    )
+    return replace(
+        fused_experts_input,
+        hidden_states=fused_experts_input.hidden_states[start:end],
+        topk_ids=fused_experts_input.topk_ids[start:end],
+        topk_weights=fused_experts_input.topk_weights[start:end],
+        routing=sliced_routing,
     )

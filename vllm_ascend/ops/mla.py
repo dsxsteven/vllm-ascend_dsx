@@ -100,6 +100,12 @@ class IndexerWrapper(nn.Module):
     def process_weights_after_loading(self) -> None:
         self.impl.process_weights_after_loading()
 
+    def prepare_pcp_keys(self, hidden_states, metadata):
+        return self.impl.prepare_pcp_keys(hidden_states, metadata)
+
+    def select_pcp_queries(self, hidden_states, q_c, weights, metadata):
+        return self.impl.select_pcp_queries(hidden_states, q_c, weights, metadata)
+
     def prepare_pcp_hidden(
         self, hidden_states: torch.Tensor, indexer_metadata: AttentionMetadata
     ) -> torch.Tensor | Callable[[], torch.Tensor]:

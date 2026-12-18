@@ -47,6 +47,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.sfa_chunking import SFAChunk, build_pcp_query_chunks, glm_pcp_chunk_size
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
@@ -241,6 +242,7 @@ class AscendSFAIndexerMetadata:
     qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
+    pcp_query_chunks: tuple[SFAChunk, ...] = ()
 
 
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
@@ -1057,6 +1059,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         )
         return q_stream, fuse_cache, fuse_store
 
+    def prepare_pcp_keys(self, hidden_states, metadata):
+        """Write the full replicated GLM indexer cache once, including padding."""
+        keys, scales, weights = self.forward_k(hidden_states, metadata.cos, metadata.sin)
+        keys, scales, slots = self._gather_cache_inputs(keys, scales, metadata)
+        self.write_cache(keys, scales, slots, metadata.cache_scatter_indices)
+        return weights
+
+    def select_pcp_queries(self, hidden_states, q_c, weights, metadata):
+        """Read replicated keys without another cache exchange."""
+        q_li, q_li_scale, q_li_shape_ori = self._forward_q(hidden_states, q_c, metadata.cos, metadata.sin)
+        return self._select_from_cache(q_li, q_li_scale, q_li_shape_ori, weights, self.k_cache.kv_cache, metadata)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1236,6 +1250,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 max_model_len=self._qli_model_config.max_model_len if self._qli_model_config is not None else None,
                 visible_lengths=pack_visible_lengths,
             )
+        return self._select_from_cache(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
+
+    def _select_from_cache(self, q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata):
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
@@ -1355,6 +1372,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             QLIMetadataBuffers(qli_config, self._max_num_reqs) if qli_config is not None else None
         )
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
+        self.pcp_chunk_size = 0
+        if (
+            self.use_pcp
+            and self.use_dcp
+            and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_moe_dsa"
+        ):
+            self.pcp_chunk_size = glm_pcp_chunk_size(get_ascend_config(), vllm_config)
         if not (self.use_dcp or (self.use_sharded_dcp and self.use_pcp)):
             return
 
@@ -1945,6 +1969,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
         if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)
+        if pcp_context is not None and getattr(self, "pcp_chunk_size", 0):
+            metadata.pcp_query_chunks = build_pcp_query_chunks(
+                metadata, common_attn_metadata, self.pcp_chunk_size, indexer=True
+            )
         return metadata
 
 

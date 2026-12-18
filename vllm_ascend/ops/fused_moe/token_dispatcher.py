@@ -632,23 +632,38 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
     def token_combine(self, hidden_states, combine_metadata, bias=None):
         assert bias is None, "Bias is not supported in MoEAlltoAllvTokenDispatcher."
 
-        # 1. Preprocess using metadata
         hidden_states = self._combine_preprocess(hidden_states, combine_metadata)
+        return self.combine_prepared(hidden_states, combine_metadata)
 
-        # 2. AllToAll
+    def combine_prepared(self, send_states: torch.Tensor, combine_metadata: MoEAllToAllCombineMetadata) -> torch.Tensor:
+        """Exchange tokens in send order, then restore local token order and weights."""
         _, permutated_local_input_tokens, handle = async_all_to_all(
-            hidden_states,
+            send_states,
             combine_metadata.input_splits,
             combine_metadata.output_splits,
             self.ep_group,
         )
         handle.wait()
-        hidden_states.untyped_storage().resize_(0)
+        send_states.untyped_storage().resize_(0)
 
-        # 3. Postprocess using metadata
-        output = self._combine_postprocess(permutated_local_input_tokens, combine_metadata)
+        return self._combine_postprocess(permutated_local_input_tokens, combine_metadata)
 
-        return output
+    def exchange_combine_columns(
+        self, expert_output: torch.Tensor, combine_metadata: MoEAllToAllCombineMetadata
+    ) -> torch.Tensor:
+        """Restore send order and exchange hidden columns without a second full expert output."""
+        received = expert_output.new_empty((sum(combine_metadata.input_splits), expert_output.shape[1]))
+        for start in range(0, expert_output.shape[1], 1024):
+            columns = expert_output[:, start : start + 1024].contiguous()
+            send = self._combine_preprocess(columns, combine_metadata)
+            del columns
+            send, part, handle = async_all_to_all(
+                send, combine_metadata.input_splits, combine_metadata.output_splits, self.ep_group
+            )
+            handle.wait()
+            received[:, start : start + 1024].copy_(part)
+            del send, part, handle
+        return received
 
     def _dispatch_preprocess(self, hidden_states, topk_ids):
         hidden_shape = hidden_states.shape
